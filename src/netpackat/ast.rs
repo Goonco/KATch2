@@ -30,13 +30,13 @@ pub enum FieldType {
     Ipv4Addr,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PacketType {
     Name(Id),
     App(Id, Box<PacketType>),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum FieldLiteral {
     Decimal(String),
     Binary(String),
@@ -44,7 +44,7 @@ pub enum FieldLiteral {
     Ipv4(String),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Policy {
     Drop,
     Id,
