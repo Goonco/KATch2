@@ -2,8 +2,8 @@
 #![allow(unused_imports)]
 #![allow(non_snake_case)]
 
-use clap::{Parser, Subcommand};
 use crate::expr::Expr;
+use clap::{Parser, Subcommand};
 use std::fs;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
@@ -18,6 +18,9 @@ mod sp;
 mod spp;
 mod ui;
 mod viz;
+
+use katch2::netpackat;
+
 /// KATch2: A symbolic automata toolkit for NetKAT expressions
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
@@ -37,6 +40,10 @@ enum Commands {
         #[arg(short, long, value_name = "DIR", default_value = "./out")]
         out_dir: PathBuf,
     },
+
+    ParseNetpackat {
+        path: PathBuf,
+    },
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -52,7 +59,11 @@ async fn main() -> std::io::Result<()> {
 
             // Ensure the base output directory exists
             if let Err(e) = fs::create_dir_all(&out_dir) {
-                eprintln!("Error: Could not create output directory \"{}\": {}", out_dir.display(), e);
+                eprintln!(
+                    "Error: Could not create output directory \"{}\": {}",
+                    out_dir.display(),
+                    e
+                );
                 std::process::exit(1);
             }
 
@@ -68,7 +79,32 @@ async fn main() -> std::io::Result<()> {
                 std::process::exit(1);
             }
         }
+        Commands::ParseNetpackat { path } => {
+            if let Err(error) = parse_netpackat_file(&path) {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
     }
+    Ok(())
+}
+
+fn parse_netpackat_file(path: &Path) -> Result<(), String> {
+    let source =
+        fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
+
+    let program = netpackat::parse(&source).map_err(|error| {
+        let position = error.span.start;
+        format!(
+            "{}:{}:{}: {}",
+            path.display(),
+            position.line,
+            position.column,
+            error.message
+        )
+    })?;
+
+    println!("{program:#?}");
     Ok(())
 }
 
@@ -100,31 +136,50 @@ fn process_file(file_path: &Path, out_dir: &Path) {
                     if expressions.is_empty() {
                         println!("No expressions found or parsed in {}.", file_path.display());
                     } else {
-                        println!("Parsed {} expressions from {}.", expressions.len(), file_path.display());
-                        
+                        println!(
+                            "Parsed {} expressions from {}.",
+                            expressions.len(),
+                            file_path.display()
+                        );
+
                         // Desugar all expressions
                         let mut desugared_expressions = Vec::new();
                         for (i, expr) in expressions.iter().enumerate() {
                             match crate::desugar::desugar(expr) {
                                 Ok(desugared) => desugared_expressions.push(desugared),
                                 Err(e) => {
-                                    eprintln!("  Error desugaring expression {} in {}: {}", i + 1, file_path.display(), e);
+                                    eprintln!(
+                                        "  Error desugaring expression {} in {}: {}",
+                                        i + 1,
+                                        file_path.display(),
+                                        e
+                                    );
                                     // Skip this expression but continue with others
                                 }
                             }
                         }
-                        
+
                         if desugared_expressions.is_empty() {
-                            println!("No valid expressions after desugaring in {}.", file_path.display());
+                            println!(
+                                "No valid expressions after desugaring in {}.",
+                                file_path.display()
+                            );
                         } else {
                             let source_file_name = file_path
                                 .file_name()
                                 .unwrap_or_else(|| std::ffi::OsStr::new("unknown.k2"))
                                 .to_string_lossy();
-                            
+
                             println!("Generating static site for {}...", source_file_name);
-                            if let Err(e) = crate::ui::generate_static_site(&desugared_expressions, &source_file_name, out_dir) {
-                                eprintln!("  Error generating static site for {}: {}", source_file_name, e);
+                            if let Err(e) = crate::ui::generate_static_site(
+                                &desugared_expressions,
+                                &source_file_name,
+                                out_dir,
+                            ) {
+                                eprintln!(
+                                    "  Error generating static site for {}: {}",
+                                    source_file_name, e
+                                );
                             }
                         }
                     }
