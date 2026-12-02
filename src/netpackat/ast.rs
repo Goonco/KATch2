@@ -30,7 +30,16 @@ pub enum FieldType {
     Ipv4Addr,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl FieldType {
+    pub fn width(&self) -> u32 {
+        match self {
+            Self::Bits(bits) => bits.get(),
+            Self::Ipv4Addr => 32,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum PacketType {
     Name(Id),
     App(Id, Box<PacketType>),
@@ -45,16 +54,18 @@ pub enum FieldLiteral {
 }
 
 #[derive(Debug, Clone)]
-pub enum Policy {
+pub enum Policy<V = Id> {
     Drop,
     Id,
-    Var(Id),
+    Var(V),
     Test(Id, FieldLiteral),
     Assign(Id, FieldLiteral),
     Dup,
-    Neg(Box<Policy>),
-    Seq(Box<Policy>, Box<Policy>),
-    Union(Box<Policy>, Box<Policy>),
-    Star(Box<Policy>),
-    As(Box<Policy>, PacketType),
+    Neg(Box<Policy<V>>),
+    Seq(Box<Policy<V>>, Box<Policy<V>>),
+    Union(Box<Policy<V>>, Box<Policy<V>>),
+    Star(Box<Policy<V>>),
+    As(Box<Policy<V>>, PacketType),
 }
+
+pub type ResolvedPolicy = Policy<std::convert::Infallible>;

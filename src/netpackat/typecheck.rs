@@ -4,7 +4,7 @@ use super::ast::{Expr, FieldDecl, FieldLiteral, FieldType, PacketType, Policy};
 
 pub fn typecheck(expr: &Expr) -> Result<&PacketType, TypeError> {
     let mut checker = TypeChecker::default();
-    checker.check_expr(expr)
+    checker.run(expr)
 }
 
 #[derive(Debug)]
@@ -31,7 +31,7 @@ struct TypeChecker<'ast> {
 }
 
 impl<'ast> TypeChecker<'ast> {
-    fn check_expr(&mut self, expr: &'ast Expr) -> Result<&'ast PacketType, TypeError> {
+    fn run(&mut self, expr: &'ast Expr) -> Result<&'ast PacketType, TypeError> {
         match expr {
             Expr::Var(name) => env_lookup(&self.env.pi, name).copied(),
             Expr::Packet { name, fields, body } => {
@@ -43,7 +43,7 @@ impl<'ast> TypeChecker<'ast> {
 
                 wf_fields(fields)?;
                 self.env.sigma.insert(name.as_str(), fields);
-                self.check_expr(body)
+                self.run(body)
             }
             Expr::Let {
                 name,
@@ -57,7 +57,7 @@ impl<'ast> TypeChecker<'ast> {
 
                 self.env.pi.insert(name.as_str(), packet_type);
                 self.env.delta.insert(name.as_str(), resolved);
-                self.check_expr(body)
+                self.run(body)
             }
         }
     }
@@ -67,22 +67,8 @@ impl<'ast> TypeChecker<'ast> {
             Policy::Drop | Policy::Id | Policy::Dup => Ok(()),
 
             Policy::Test(field, literal) | Policy::Assign(field, literal) => {
-                let field_type = lookup_field(&self.env.sigma, ambient, field)?;
-                let width = match field_type {
-                    FieldType::Bits(width) => width.get(),
-                    FieldType::Ipv4Addr => 32,
-                };
-                match literal_fits(literal, width) {
-                    Some(true) => Ok(()),
-                    Some(false) => Err(TypeError {
-                        message: format!(
-                            "Literal {literal:?} exceeds the {width}-bit width of field '{field}'"
-                        ),
-                    }),
-                    None => Err(TypeError {
-                        message: format!("Invalid literal {literal:?} for field '{field}'"),
-                    }),
-                }
+                let width = lookup_field(&self.env.sigma, ambient, field)?.width();
+                check_literal(field, literal, width).map(|_| ())
             }
             Policy::Var(name) => {
                 let declared = *env_lookup(&self.env.pi, name)?;
@@ -210,64 +196,56 @@ fn lookup_field<'ast>(
     }
 }
 
-// None indicates a malformed literal.
-fn literal_fits(literal: &FieldLiteral, width: u32) -> Option<bool> {
-    let (digits, radix) = match literal {
-        FieldLiteral::Decimal(digits) => (digits, 10),
-        FieldLiteral::Binary(digits) => (digits, 2),
-        FieldLiteral::Hex(digits) => (digits, 16),
-        FieldLiteral::Ipv4(address) => {
-            let value = ipv4_value(address)?;
-            return Some(u32::BITS - value.leading_zeros() <= width);
-        }
-    };
-    if digits.is_empty() || !digits.chars().all(|digit| digit.is_digit(radix)) {
+fn parse_unsigned(digits: &str, radix: u32) -> Option<u128> {
+    if digits.starts_with('+') {
         return None;
     }
-
-    let digits = digits.trim_start_matches('0');
-    let Some(first) = digits.chars().next() else {
-        return Some(true);
-    };
-    if radix == 10 {
-        return Some(decimal_fits(digits, width));
-    }
-
-    // Each digit after the first contributes one bit in binary or four in hex.
-    let first_width = u32::BITS - first.to_digit(radix)?.leading_zeros();
-    let bits_per_digit = radix.trailing_zeros();
-    Some(
-        first_width <= width
-            && digits.len() - 1 <= ((width - first_width) / bits_per_digit) as usize,
-    )
+    u128::from_str_radix(digits, radix).ok()
 }
 
-fn decimal_fits(digits: &str, width: u32) -> bool {
-    if digits.len() <= (width / 4) as usize {
-        return true;
-    }
+fn literal_value_and_width(literal: &FieldLiteral) -> Option<(u128, usize)> {
+    Some(match literal {
+        FieldLiteral::Decimal(digits) => {
+            let value = parse_unsigned(digits, 10)?;
+            let width = (u128::BITS - value.leading_zeros()).max(1);
+            (value, width as usize)
+        }
+        FieldLiteral::Binary(digits) => (parse_unsigned(digits, 2)?, digits.len()),
+        FieldLiteral::Hex(digits) => (parse_unsigned(digits, 16)?, digits.len().checked_mul(4)?),
+        FieldLiteral::Ipv4(address) => (u128::from(ipv4_value(address)?), 32),
+    })
+}
 
-    // Accumulate the value in little-endian 32-bit words, stopping at overflow.
-    let mut words = vec![0u32];
-    for digit in digits.bytes() {
-        let mut carry = u64::from(digit - b'0');
-        for word in &mut words {
-            carry += u64::from(*word) * 10;
-            *word = carry as u32;
-            carry >>= u32::BITS;
-        }
-        if carry != 0 {
-            words.push(carry as u32);
-        }
-
-        let high_word = words[words.len() - 1];
-        let bits = (words.len() - 1) as u64 * u64::from(u32::BITS)
-            + u64::from(u32::BITS - high_word.leading_zeros());
-        if bits > u64::from(width) {
-            return false;
-        }
+fn check_literal(
+    field: &str,
+    literal: &FieldLiteral,
+    field_width: u32,
+) -> Result<(u128, usize), TypeError> {
+    let (value, width) = literal_value_and_width(literal).ok_or_else(|| TypeError {
+        message: format!("Invalid literal {literal:?} for field '{field}'"),
+    })?;
+    if width > field_width as usize {
+        return Err(TypeError {
+            message: format!(
+                "Literal {literal:?} exceeds the {field_width}-bit width of field '{field}'"
+            ),
+        });
     }
-    true
+    Ok((value, width))
+}
+
+pub(super) fn literal_bits(
+    field: &str,
+    literal: &FieldLiteral,
+    field_width: u32,
+) -> Result<Vec<bool>, TypeError> {
+    let (value, width) = check_literal(field, literal, field_width)?;
+    let value_width = (u128::BITS - value.leading_zeros()) as usize;
+    let mut bits: Vec<bool> = (0..value_width)
+        .map(|bit| (value >> bit) & 1 == 1)
+        .collect();
+    bits.resize(width, false);
+    Ok(bits)
 }
 
 fn ipv4_value(address: &str) -> Option<u32> {
@@ -417,12 +395,7 @@ mod tests {
 
     #[test]
     fn checks_literal_widths_in_tests_and_assignments() {
-        for (fits, overflows) in [
-            ("31", "32"),
-            ("0b00011111", "0b100000"),
-            ("0x001f", "0x20"),
-            ("0.0.0.31", "0.0.0.32"),
-        ] {
+        for (fits, overflows) in [("31", "32"), ("0b11111", "0b100000"), ("0xf", "0x20")] {
             for operator in ["=", ":="] {
                 assert_type(
                     &format!("{HEADER} let main : Header = kind {operator} {fits} in main"),
@@ -453,21 +426,61 @@ mod tests {
     }
 
     #[test]
-    fn checks_decimal_literals_wider_than_u128() {
-        const TWO_TO_128: &str = "340282366920938463463374607431768211456";
+    fn agrees_with_katch2_on_supported_alias_literals() {
+        use crate::{desugar::desugar, parser::parse_expressions};
 
-        assert_type(
-            &format!(
-                "packet Wide {{ f: bits[129] }} in let main : Wide = f = {TWO_TO_128} in main"
+        for (width, literal, expected) in [
+            (5, "31", true),
+            (5, "0b11111", true),
+            (5, "0b00011111", false),
+            (5, "0x001f", false),
+            (5, "0.0.0.31", false),
+            (32, "0.0.0.31", true),
+            (129, "1", true),
+            (129, "340282366920938463463374607431768211456", false),
+        ] {
+            for (typed_op, katch_op) in [("=", "~"), (":=", ":=")] {
+                let typed = format!(
+                    "packet H {{ f: bits[{width}] }} in let p : H = f {typed_op} {literal} in p"
+                );
+                let katch = format!("let f = &x[0..{width}] in f {katch_op} {literal}");
+                let ast = parse(&typed).unwrap();
+                let katch_accepted =
+                    parse_expressions(&katch).is_ok_and(|exprs| desugar(&exprs[0]).is_ok());
+                assert_eq!(katch_accepted, expected, "{katch}");
+                assert_eq!(typecheck(&ast).is_ok(), katch_accepted, "{typed}");
+            }
+        }
+    }
+
+    #[test]
+    fn katch2_desugars_the_generated_ast_at_the_u128_boundary() {
+        use super::{FieldLiteral, literal_bits};
+        use crate::{
+            desugar::desugar,
+            expr::{Expr as KatchExpr, Pattern},
+        };
+
+        let value = FieldLiteral::Decimal(u128::MAX.to_string());
+        let bits = literal_bits("f", &value, 129).unwrap();
+        assert_eq!(bits, vec![true; 128]);
+        assert!(literal_bits("f", &value, 127).is_err());
+
+        let full_width_bits = [bits.clone(), vec![false]].concat();
+        let comparisons = [
+            (
+                KatchExpr::var_assign("f".into(), bits.clone()),
+                KatchExpr::bit_range_assign(0, 129, full_width_bits.clone()),
             ),
-            PacketType::Name("Wide".into()),
-        );
-        assert_type_error(
-            &format!(
-                "packet Wide {{ f: bits[128] }} in let main : Wide = f = {TWO_TO_128} in main"
+            (
+                KatchExpr::var_match("f".into(), Pattern::Exact(bits)),
+                KatchExpr::bit_range_test(0, 129, full_width_bits),
             ),
-            "exceeds the 128-bit width of field 'f'",
-        );
+        ];
+        for (aliased, expected) in comparisons {
+            let expr = KatchExpr::let_bit_range("f".into(), 0, 129, aliased);
+            assert_eq!(desugar(&expr).unwrap(), desugar(&expected).unwrap());
+        }
     }
 
     #[test]
