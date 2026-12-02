@@ -5,4 +5,4 @@ pub mod transpile;
 pub mod typecheck;
 
 pub use parser::parse;
-pub use typecheck::typecheck;
+pub use typecheck::{typecheck, typecheck_and_resolve};

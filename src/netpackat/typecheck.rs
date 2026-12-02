@@ -2,9 +2,18 @@ use std::collections::{HashMap, HashSet};
 
 use super::ast::{Expr, FieldDecl, FieldLiteral, FieldType, PacketType, Policy};
 
+#[derive(Debug)]
+pub struct CheckedProgram<'ast> {
+    pub entry_type: &'ast PacketType,
+    pub ast: Expr,
+}
+
+pub fn typecheck_and_resolve(expr: &Expr) -> Result<CheckedProgram<'_>, TypeError> {
+    TypeChecker::default().run(expr)
+}
+
 pub fn typecheck(expr: &Expr) -> Result<&PacketType, TypeError> {
-    let mut checker = TypeChecker::default();
-    checker.run(expr)
+    Ok(typecheck_and_resolve(expr)?.entry_type)
 }
 
 #[derive(Debug)]
@@ -31,9 +40,12 @@ struct TypeChecker<'ast> {
 }
 
 impl<'ast> TypeChecker<'ast> {
-    fn run(&mut self, expr: &'ast Expr) -> Result<&'ast PacketType, TypeError> {
+    fn run(&mut self, expr: &'ast Expr) -> Result<CheckedProgram<'ast>, TypeError> {
         match expr {
-            Expr::Var(name) => env_lookup(&self.env.pi, name).copied(),
+            Expr::Var(name) => Ok(CheckedProgram {
+                entry_type: *env_lookup(&self.env.pi, name)?,
+                ast: Expr::Var(name.clone()),
+            }),
             Expr::Packet { name, fields, body } => {
                 if self.env.sigma.contains_key(name.as_str()) {
                     return Err(TypeError {
@@ -43,7 +55,16 @@ impl<'ast> TypeChecker<'ast> {
 
                 wf_fields(fields)?;
                 self.env.sigma.insert(name.as_str(), fields);
-                self.run(body)
+
+                let CheckedProgram { entry_type, ast } = self.run(body)?;
+                Ok(CheckedProgram {
+                    entry_type,
+                    ast: Expr::Packet {
+                        name: name.clone(),
+                        fields: fields.clone(),
+                        body: Box::new(ast),
+                    },
+                })
             }
             Expr::Let {
                 name,
@@ -56,8 +77,18 @@ impl<'ast> TypeChecker<'ast> {
                 let resolved = resolve(&self.env.delta, policy)?;
 
                 self.env.pi.insert(name.as_str(), packet_type);
-                self.env.delta.insert(name.as_str(), resolved);
-                self.run(body)
+                self.env.delta.insert(name.as_str(), resolved.clone());
+
+                let CheckedProgram { entry_type, ast } = self.run(body)?;
+                Ok(CheckedProgram {
+                    entry_type,
+                    ast: Expr::Let {
+                        name: name.clone(),
+                        packet_type: packet_type.clone(),
+                        policy: resolved,
+                        body: Box::new(ast),
+                    },
+                })
             }
         }
     }

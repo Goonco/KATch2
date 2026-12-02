@@ -1,0 +1,14 @@
+packet Ethernet {
+  eth_type: bits[16]
+} in
+packet IPv4 {
+  ip_dst: ip4_addr
+  ip_src: ip4_addr
+} in
+let ipv4_filter : Ethernet = eth_type = 0x0800 in
+let arp_filter  : Ethernet = eth_type = 0x0806 in
+let allow_host  : IPv4     = ip_dst = 10.0.0.1 in
+let main : Ethernet =
+  arp_filter + (ipv4_filter; (allow_host as Ethernet<IPv4>))
+in
+main

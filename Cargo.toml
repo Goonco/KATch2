@@ -43,5 +43,9 @@ tokio = { version = "1.36.0", default-features = false, features = ["macros", "r
 [dev-dependencies]
 katch2 = { path = ".", version = "0.1.0" }
 
+[[example]]
+name = "compare_netpackat_ast"
+path = "tests/netpackat/compare_ast.rs"
+
 [profile.release]
 codegen-units = 1

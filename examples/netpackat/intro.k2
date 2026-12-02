@@ -1,0 +1,13 @@
+let eth_type_0     = &x[0..16] in
+let ip_dst_at_0  = &x[0..32] in
+let ip_src_at_0  = &x[32..64] in
+
+let ipv4_filter      = eth_type_0 ~ 0x0800 in
+let arp_filter       = eth_type_0 ~ 0x0806 in
+let allow_host       = ip_dst_at_0 ~ 10.0.0.1 in
+
+let ip_dst_at_16 = &x[16..48] in
+let ip_src_at_16 = &x[48..80] in
+let allow_host_at_16 = ip_dst_at_16 ~ 10.0.0.1 in
+let main = arp_filter + (ipv4_filter; allow_host_at_16) in
+main

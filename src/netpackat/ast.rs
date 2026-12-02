@@ -18,13 +18,13 @@ pub enum Expr {
     },
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct FieldDecl {
     pub name: Id,
     pub ty: FieldType,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum FieldType {
     Bits(NonZeroU32),
     Ipv4Addr,
