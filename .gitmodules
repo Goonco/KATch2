@@ -1,4 +1,8 @@
 [submodule "proposal"]
-	path = project
+	path = cse590
 	url = https://github.com/Goonco/cse590_proposal.git
+	branch = main
+[submodule "cse595"]
+	path = cse595
+	url = https://github.com/Goonco/cse595.git
 	branch = main
