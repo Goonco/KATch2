@@ -2,21 +2,25 @@ use std::num::NonZeroU32;
 
 pub type Id = String;
 
+use std::convert::Infallible;
+
 #[derive(Debug)]
-pub enum Expr {
+pub enum Expr<V = Id> {
     Var(Id),
     Packet {
         name: Id,
         fields: Vec<FieldDecl>,
-        body: Box<Expr>,
+        body: Box<Expr<V>>,
     },
     Let {
         name: Id,
         packet_type: PacketType,
-        policy: Policy,
-        body: Box<Expr>,
+        policy: Policy<V>,
+        body: Box<Expr<V>>,
     },
 }
+
+pub type ResolvedExpr = Expr<Infallible>;
 
 #[derive(Debug, Clone)]
 pub struct FieldDecl {

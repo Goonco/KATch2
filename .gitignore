@@ -10,5 +10,3 @@ ai_data/
 
 # API keys
 api_keys.json
-
-nlp/*

@@ -5,7 +5,7 @@ use clap::Parser;
 use katch2::{
     desugar::desugar,
     expr::Expr,
-    netpackat::{self, transpile::transpile},
+    netpackat::{self, transpiler::transpile},
     parser::parse_expressions,
 };
 use std::{
@@ -60,9 +60,10 @@ fn compare_files(args: &Args) -> Result<bool, Box<dyn Error>> {
             error.message
         )
     })?;
-    let actual = transpile(&typed)
-        .map_err(|error| format!("{}: {error:?}", args.netpackat.display()))?
-        .expr;
+    let resolved = netpackat::typecheck(&typed)
+        .map_err(|error| format!("{}: {}", args.netpackat.display(), error.message))?;
+    let actual = transpile(resolved)
+        .map_err(|error| format!("{}: {error:?}", args.netpackat.display()))?;
 
     let expected = desugar(expected).map_err(|error| format!("{}: {error}", args.k2.display()))?;
     let actual =

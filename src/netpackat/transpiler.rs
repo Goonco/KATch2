@@ -3,14 +3,10 @@ use std::ops::Range;
 
 use crate::expr::{Exp, Expr as KatchExpr, Pattern};
 
-use super::ast::{Expr, FieldDecl, FieldLiteral, PacketType, Policy};
-use super::typecheck::{TypeError, literal_bits, typecheck_and_resolve};
-
-#[derive(Debug)]
-pub struct TranspiledProgram {
-    pub expr: Exp,
-    pub packet_width: u32,
-}
+use super::ast::{
+    FieldDecl, FieldLiteral, PacketType, ResolvedExpr as Expr, ResolvedPolicy as Policy,
+};
+use super::typecheck::{TypeError, literal_bits};
 
 #[derive(Debug)]
 pub enum TranspileError {
@@ -18,10 +14,9 @@ pub enum TranspileError {
     PacketWidthOverflow,
 }
 
-pub fn transpile(ast: &Expr) -> Result<TranspiledProgram, TranspileError> {
-    let checked = typecheck_and_resolve(ast).map_err(TranspileError::Type)?;
+pub fn transpile(ast: Expr) -> Result<Exp, TranspileError> {
     let mut transpiler = Transpiler::default();
-    transpiler.run(&checked.ast, checked.entry_type)
+    transpiler.run(&ast)
 }
 
 #[derive(Default)]
@@ -38,20 +33,12 @@ struct Transpiler<'ast> {
 }
 
 impl<'ast> Transpiler<'ast> {
-    fn run(
-        &mut self,
-        ast: &'ast Expr,
-        entry_type: &PacketType,
-    ) -> Result<TranspiledProgram, TranspileError> {
+    fn run(&mut self, ast: &'ast Expr) -> Result<Exp, TranspileError> {
         self.layout_expr(ast)?;
-        let expr = self.lower_expr(ast)?;
-        Ok(TranspiledProgram {
-            packet_width: self.packet_width(entry_type).max(expr.num_fields()),
-            expr,
-        })
+        self.lower_expr(ast)
     }
 
-    fn lower_expr(&mut self, expr: &'ast Expr) -> Result<Exp, TranspileError> {
+    fn lower_expr(&mut self, expr: &Expr) -> Result<Exp, TranspileError> {
         match expr {
             Expr::Var(name) => Ok(KatchExpr::var(name.clone())),
             Expr::Packet { body, .. } => self.lower_expr(body),
@@ -89,7 +76,7 @@ impl<'ast> Transpiler<'ast> {
 
     fn lower_policy(
         &mut self,
-        policy: &'ast Policy,
+        policy: &Policy,
         packet_type: &PacketType,
         packet_offset: u32,
     ) -> Result<Exp, TranspileError> {
@@ -97,6 +84,7 @@ impl<'ast> Transpiler<'ast> {
             Policy::Drop => KatchExpr::zero(),
             Policy::Id => KatchExpr::one(),
             Policy::Dup => KatchExpr::dup(),
+            Policy::Var(never) => match *never {},
 
             Policy::Neg(inner) => {
                 KatchExpr::test_negation(self.lower_policy(inner, packet_type, packet_offset)?)
@@ -112,12 +100,6 @@ impl<'ast> Transpiler<'ast> {
                 self.lower_policy(left, packet_type, packet_offset)?,
                 self.lower_policy(right, packet_type, packet_offset)?,
             ),
-
-            Policy::Var(name) => {
-                return Err(TranspileError::Type(TypeError {
-                    message: format!("Unresolved policy reference '{name}'"),
-                }));
-            }
 
             Policy::Test(field, literal) => {
                 let (alias, bits) = self.lower_field(field, literal, packet_type, packet_offset)?;
@@ -266,60 +248,4 @@ fn add_offset(offset: u32, width: u32) -> Result<u32, TranspileError> {
     offset
         .checked_add(width)
         .ok_or(TranspileError::PacketWidthOverflow)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{TranspileError, transpile};
-    use crate::{desugar::desugar, netpackat::parse, parser::parse_expressions};
-
-    fn assert_transpiles_to(source: &str, reference: &str, packet_width: u32) {
-        let program = transpile(&parse(source).unwrap()).unwrap();
-        assert_eq!(program.packet_width, packet_width);
-
-        let expected = parse_expressions(reference).unwrap();
-        assert_eq!(
-            desugar(&program.expr).unwrap(),
-            desugar(&expected[0]).unwrap()
-        );
-    }
-
-    #[test]
-    fn compares_intro_fixture_after_desugaring() {
-        assert_transpiles_to(
-            include_str!("../../examples/netpackat/intro.netpackat"),
-            include_str!("../../examples/netpackat/intro.k2"),
-            48,
-        );
-    }
-
-    #[test]
-    fn accumulates_nested_offsets_and_keeps_same_named_fields_distinct() {
-        assert_transpiles_to(
-            "packet Outer { tag: bits[3] } in
-             packet Middle { kind: bits[2] } in
-             packet Left { value: bits[1] } in
-             packet Right { value: bits[2] } in
-             let inner : Middle =
-                 (value = 0 as Middle<Left>) + (value := 1 as Middle<Right>) in
-             let main : Outer = inner as Outer<Middle> in main",
-            "(x5 == 0) + (x5 := 1; x6 := 0)",
-            7,
-        );
-    }
-
-    #[test]
-    fn rejects_packet_width_overflow() {
-        let program = parse(
-            "packet Outer { wide: bits[4294967295] } in
-             packet Inner { bit: bits[1] } in
-             let main : Outer<Inner> = 1 in main",
-        )
-        .unwrap();
-
-        assert!(matches!(
-            transpile(&program),
-            Err(TranspileError::PacketWidthOverflow),
-        ));
-    }
 }

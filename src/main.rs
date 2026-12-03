@@ -41,8 +41,27 @@ enum Commands {
         out_dir: PathBuf,
     },
 
-    ParseNetpackat {
+    /// Generate one mutant from a NetPacKAT file.
+    Mutate {
         path: PathBuf,
+
+        #[arg(long, default_value_t = 0)]
+        seed: u64,
+    },
+
+    /// Generate the same number of mutants for every seed.nk2 under a directory.
+    MutateSeeds {
+        #[arg(default_value = "src/netpackat/mutate/data/seeds")]
+        root: PathBuf,
+
+        #[arg(long)]
+        count: usize,
+
+        #[arg(long, default_value_t = 0)]
+        seed: u64,
+
+        #[arg(long)]
+        out_dir: PathBuf,
     },
 }
 
@@ -79,32 +98,92 @@ async fn main() -> std::io::Result<()> {
                 std::process::exit(1);
             }
         }
-        Commands::ParseNetpackat { path } => {
-            if let Err(error) = parse_netpackat_file(&path) {
-                eprintln!("{error}");
-                std::process::exit(1);
-            }
-        }
+        Commands::Mutate { path, seed } => mutate_netpackat_file(&path, seed)?,
+        Commands::MutateSeeds {
+            root,
+            count,
+            seed,
+            out_dir,
+        } => mutate_netpackat_seeds(&root, &out_dir, seed, count)?,
     }
     Ok(())
 }
 
-fn parse_netpackat_file(path: &Path) -> Result<(), String> {
-    let source =
-        fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
+fn generate_netpackat_mutants(
+    path: &Path,
+    seed: u64,
+    count: usize,
+) -> std::io::Result<Vec<netpackat::mutate::mutator::Mutant>> {
+    use netpackat::mutate::mutator::mutate;
+    use std::{collections::HashMap, io};
 
-    let program = netpackat::parse(&source).map_err(|error| {
-        let position = error.span.start;
-        format!(
-            "{}:{}:{}: {}",
-            path.display(),
-            position.line,
-            position.column,
-            error.message
+    let source = fs::read_to_string(path)?;
+    let invalid_data = |message| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{}: {message}", path.display()),
         )
-    })?;
+    };
+    let ast = netpackat::parse(&source).map_err(|err| invalid_data(err.message))?;
+    mutate(&ast, &HashMap::new(), seed, count).map_err(|err| invalid_data(err.message))
+}
 
-    println!("{program:#?}");
+fn mutate_netpackat_file(path: &Path, seed: u64) -> std::io::Result<()> {
+    use netpackat::mutate::pretty::pretty_print;
+
+    let mutants = generate_netpackat_mutants(path, seed, 1)?;
+    let mutant = mutants
+        .first()
+        .ok_or_else(|| std::io::Error::other("No applicable mutation"))?;
+    print!("{}", pretty_print(&mutant.expr));
+    Ok(())
+}
+
+fn mutate_netpackat_seeds(root: &Path, out_dir: &Path, seed: u64, count: usize) -> std::io::Result<()> {
+    use netpackat::mutate::pretty::pretty_print;
+    use std::io;
+
+    let mut batches = Vec::new();
+    for entry in WalkDir::new(root).min_depth(2).sort_by_file_name() {
+        let entry = entry.map_err(io::Error::other)?;
+        if !entry.file_type().is_file() || entry.file_name() != "seed.nk2" {
+            continue;
+        }
+
+        let path = entry.path();
+        let mutants = generate_netpackat_mutants(path, seed, count)?;
+        if mutants.len() != count {
+            return Err(io::Error::other(format!(
+                "{}: requested {count} mutants, only {} available",
+                path.display(),
+                mutants.len(),
+            )));
+        }
+
+        let relative_path = path.strip_prefix(root).map_err(io::Error::other)?;
+        let seed_dir = relative_path.parent().expect("seed.nk2 has a parent");
+        batches.push((out_dir.join(seed_dir), mutants));
+    }
+
+    if batches.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no seed.nk2 files under {}", root.display()),
+        ));
+    }
+
+    if let Some(parent) = out_dir.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::create_dir(out_dir)?;
+
+    for (directory, mutants) in batches {
+        fs::create_dir_all(&directory)?;
+        for (index, mutant) in mutants.into_iter().enumerate() {
+            let path = directory.join(format!("mutant-{:03}.nk2", index + 1));
+            fs::write(path, pretty_print(&mutant.expr))?;
+        }
+    }
     Ok(())
 }
 

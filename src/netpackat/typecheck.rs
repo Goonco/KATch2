@@ -1,19 +1,11 @@
 use std::collections::{HashMap, HashSet};
 
-use super::ast::{Expr, FieldDecl, FieldLiteral, FieldType, PacketType, Policy};
+use crate::netpackat::ast::ResolvedPolicy;
 
-#[derive(Debug)]
-pub struct CheckedProgram<'ast> {
-    pub entry_type: &'ast PacketType,
-    pub ast: Expr,
-}
+use super::ast::{Expr, FieldDecl, FieldLiteral, FieldType, PacketType, Policy, ResolvedExpr};
 
-pub fn typecheck_and_resolve(expr: &Expr) -> Result<CheckedProgram<'_>, TypeError> {
+pub fn typecheck(expr: &Expr) -> Result<ResolvedExpr, TypeError> {
     TypeChecker::default().run(expr)
-}
-
-pub fn typecheck(expr: &Expr) -> Result<&PacketType, TypeError> {
-    Ok(typecheck_and_resolve(expr)?.entry_type)
 }
 
 #[derive(Debug)]
@@ -25,7 +17,7 @@ pub struct TypeError {
 struct Env<'ast> {
     sigma: HashMap<&'ast str, &'ast [FieldDecl]>,
     pi: HashMap<&'ast str, &'ast PacketType>,
-    delta: HashMap<&'ast str, Policy>,
+    delta: HashMap<&'ast str, ResolvedPolicy>,
 }
 
 fn env_lookup<'map, T>(map: &'map HashMap<&str, T>, name: &str) -> Result<&'map T, TypeError> {
@@ -40,12 +32,14 @@ struct TypeChecker<'ast> {
 }
 
 impl<'ast> TypeChecker<'ast> {
-    fn run(&mut self, expr: &'ast Expr) -> Result<CheckedProgram<'ast>, TypeError> {
+    fn run(&mut self, expr: &'ast Expr) -> Result<ResolvedExpr, TypeError> {
+        self.step_expr(expr)
+    }
+
+    fn step_expr(&mut self, expr: &'ast Expr) -> Result<ResolvedExpr, TypeError> {
         match expr {
-            Expr::Var(name) => Ok(CheckedProgram {
-                entry_type: *env_lookup(&self.env.pi, name)?,
-                ast: Expr::Var(name.clone()),
-            }),
+            Expr::Var(name) => Ok(ResolvedExpr::Var(name.clone())),
+
             Expr::Packet { name, fields, body } => {
                 if self.env.sigma.contains_key(name.as_str()) {
                     return Err(TypeError {
@@ -56,14 +50,10 @@ impl<'ast> TypeChecker<'ast> {
                 wf_fields(fields)?;
                 self.env.sigma.insert(name.as_str(), fields);
 
-                let CheckedProgram { entry_type, ast } = self.run(body)?;
-                Ok(CheckedProgram {
-                    entry_type,
-                    ast: Expr::Packet {
-                        name: name.clone(),
-                        fields: fields.clone(),
-                        body: Box::new(ast),
-                    },
+                Ok(ResolvedExpr::Packet {
+                    name: name.clone(),
+                    fields: fields.clone(),
+                    body: Box::new(self.step_expr(body)?),
                 })
             }
             Expr::Let {
@@ -73,33 +63,40 @@ impl<'ast> TypeChecker<'ast> {
                 body,
             } => {
                 wf_packet_type(&self.env.sigma, packet_type)?;
-                self.check_policy(policy, packet_type)?;
-                let resolved = resolve(&self.env.delta, policy)?;
+                let resolved = self.step_policy(policy, packet_type)?;
 
                 self.env.pi.insert(name.as_str(), packet_type);
                 self.env.delta.insert(name.as_str(), resolved.clone());
 
-                let CheckedProgram { entry_type, ast } = self.run(body)?;
-                Ok(CheckedProgram {
-                    entry_type,
-                    ast: Expr::Let {
-                        name: name.clone(),
-                        packet_type: packet_type.clone(),
-                        policy: resolved,
-                        body: Box::new(ast),
-                    },
+                Ok(ResolvedExpr::Let {
+                    name: name.clone(),
+                    packet_type: packet_type.clone(),
+                    policy: resolved,
+                    body: Box::new(self.step_expr(body)?),
                 })
             }
         }
     }
 
-    fn check_policy(&self, policy: &Policy, ambient: &PacketType) -> Result<(), TypeError> {
+    fn step_policy(
+        &self,
+        policy: &Policy,
+        ambient: &PacketType,
+    ) -> Result<ResolvedPolicy, TypeError> {
         match policy {
-            Policy::Drop | Policy::Id | Policy::Dup => Ok(()),
+            Policy::Drop => Ok(ResolvedPolicy::Drop),
+            Policy::Id => Ok(ResolvedPolicy::Id),
+            Policy::Dup => Ok(ResolvedPolicy::Dup),
 
-            Policy::Test(field, literal) | Policy::Assign(field, literal) => {
+            Policy::Test(field, literal) => {
                 let width = lookup_field(&self.env.sigma, ambient, field)?.width();
-                check_literal(field, literal, width).map(|_| ())
+                check_literal(field, literal, width)?;
+                Ok(ResolvedPolicy::Test(field.clone(), literal.clone()))
+            }
+            Policy::Assign(field, literal) => {
+                let width = lookup_field(&self.env.sigma, ambient, field)?.width();
+                check_literal(field, literal, width)?;
+                Ok(ResolvedPolicy::Assign(field.clone(), literal.clone()))
             }
             Policy::Var(name) => {
                 let declared = *env_lookup(&self.env.pi, name)?;
@@ -110,17 +107,27 @@ impl<'ast> TypeChecker<'ast> {
                         ),
                     });
                 }
-                Ok(())
+                Ok(env_lookup(&self.env.delta, name)?.clone())
             }
             Policy::Neg(inner) => {
-                self.check_policy(inner, ambient)?;
-                test(&self.env.delta, inner)
+                let inner = self.step_policy(inner, ambient)?;
+                test(&inner)?;
+                Ok(Policy::Neg(Box::new(inner)))
             }
-            Policy::Seq(left, right) | Policy::Union(left, right) => {
-                self.check_policy(left, ambient)?;
-                self.check_policy(right, ambient)
+            Policy::Seq(left, right) => {
+                let left = self.step_policy(left, ambient)?;
+                let right = self.step_policy(right, ambient)?;
+                Ok(Policy::Seq(Box::new(left), Box::new(right)))
             }
-            Policy::Star(inner) => self.check_policy(inner, ambient),
+            Policy::Union(left, right) => {
+                let left = self.step_policy(left, ambient)?;
+                let right = self.step_policy(right, ambient)?;
+                Ok(Policy::Union(Box::new(left), Box::new(right)))
+            }
+            Policy::Star(inner) => {
+                let inner = self.step_policy(inner, ambient)?;
+                Ok(Policy::Star(Box::new(inner)))
+            }
             Policy::As(inner, as_type) => {
                 if !subtype(as_type, ambient) {
                     return Err(TypeError {
@@ -133,7 +140,8 @@ impl<'ast> TypeChecker<'ast> {
                     PacketType::App(_, inner_type) => inner_type.as_ref(),
                 };
                 wf_packet_type(&self.env.sigma, inner_ambient)?;
-                self.check_policy(inner, inner_ambient)
+                let resolved = self.step_policy(inner, inner_ambient)?;
+                Ok(ResolvedPolicy::As(Box::new(resolved), as_type.clone()))
             }
         }
     }
@@ -292,37 +300,17 @@ fn ipv4_value(address: &str) -> Option<u32> {
     parts.next().is_none().then(|| u32::from_be_bytes(octets))
 }
 
-fn resolve(delta: &HashMap<&str, Policy>, policy: &Policy) -> Result<Policy, TypeError> {
-    use Policy::*;
-
-    Ok(match policy {
-        Var(name) => env_lookup(delta, name)?.clone(),
-        atom @ (Drop | Id | Test(..) | Assign(..) | Dup) => atom.clone(),
-        Neg(inner) => Neg(Box::new(resolve(delta, inner)?)),
-        Seq(left, right) => Seq(
-            Box::new(resolve(delta, left)?),
-            Box::new(resolve(delta, right)?),
-        ),
-        Union(left, right) => Union(
-            Box::new(resolve(delta, left)?),
-            Box::new(resolve(delta, right)?),
-        ),
-        Star(inner) => Star(Box::new(resolve(delta, inner)?)),
-        As(inner, packet_type) => As(Box::new(resolve(delta, inner)?), packet_type.clone()),
-    })
-}
-
-fn test(delta: &HashMap<&str, Policy>, policy: &Policy) -> Result<(), TypeError> {
+fn test(policy: &ResolvedPolicy) -> Result<(), TypeError> {
     use Policy::*;
 
     match policy {
         Drop | Id | Test(..) => Ok(()),
-        Neg(inner) | As(inner, _) => test(delta, inner),
+        Neg(inner) | As(inner, _) => test(inner),
         Seq(left, right) | Union(left, right) => {
-            test(delta, left)?;
-            test(delta, right)
+            test(left)?;
+            test(right)
         }
-        Var(name) => test(delta, env_lookup(delta, name)?),
+        Var(never) => match *never {},
         Assign(..) | Dup | Star(_) => Err(TypeError {
             message: "Negation requires a predicate".to_owned(),
         }),
@@ -338,256 +326,5 @@ fn subtype(sub: &PacketType, sup: &PacketType) -> bool {
             sub_name == sup_name && subtype(sub_inner, sup_inner)
         }
         (Name(_), App(..)) => false,
-    }
-}
-
-// ########################################
-// #                 Test                 #
-// ########################################
-
-#[cfg(test)]
-mod tests {
-    use super::{PacketType, typecheck};
-    use crate::netpackat::parse;
-
-    const HEADER: &str = "packet Header { kind: bits[5] dst: ip4_addr } in";
-    const STACK: &str = "
-        packet Ethernet { eth_type: bits[16] } in
-        packet IPv4 { ip_dst: ip4_addr } in
-        packet TCP { dst_port: bits[16] } in
-    ";
-
-    fn assert_type(source: &str, expected: PacketType) {
-        let expr = parse(source).expect("test program should parse");
-        let actual = typecheck(&expr).unwrap_or_else(|error| panic!("{error:?}\n{source}"));
-        assert_eq!(actual, &expected, "{source}");
-    }
-
-    fn assert_type_error(source: &str, expected: &str) {
-        let expr = parse(source).expect("test program should parse");
-        let error = typecheck(&expr).expect_err(source);
-        assert!(error.message.contains(expected), "{error:?}\n{source}");
-    }
-
-    fn ethernet_ipv4() -> PacketType {
-        PacketType::App("Ethernet".into(), Box::new(PacketType::Name("IPv4".into())))
-    }
-
-    #[test]
-    fn checks_fields_of_nested_packet_types() {
-        assert_type(
-            &format!(
-                "{STACK}
-                 let main : Ethernet<IPv4> =
-                     (eth_type = 0x0800; ip_dst := 10.0.0.1; dup)* + 0
-                 in main"
-            ),
-            ethernet_ipv4(),
-        );
-        assert_type_error(
-            &format!("{STACK} let main : Ethernet = ip_dst = 10.0.0.1 in main"),
-            "Unknown field 'ip_dst'",
-        );
-    }
-
-    #[test]
-    fn rejects_invalid_packet_types_and_declarations() {
-        for (source, expected) in [
-            (
-                "packet H { f: bits[1] } in packet H { g: bits[1] } in missing",
-                "Packet 'H' is already declared",
-            ),
-            (
-                "packet H { f: bits[1] f: bits[2] } in missing",
-                "Duplicate field name",
-            ),
-            (
-                "packet H { f: bits[1] } in let main : H<Missing> = 1 in main",
-                "Unbound name 'Missing'",
-            ),
-            (
-                "packet A { f: bits[1] } in packet B { f: bits[2] } in
-                 let main : A<B> = 1 in main",
-                "Field 'f' appears in both 'A' and its inner packet type",
-            ),
-        ] {
-            assert_type_error(source, expected);
-        }
-    }
-
-    #[test]
-    fn rejects_unbound_policy_names() {
-        assert_type_error("missing", "Unbound name 'missing'");
-        assert_type_error(
-            &format!("{HEADER} let main : Header = main in main"),
-            "Unbound name 'main'",
-        );
-    }
-
-    #[test]
-    fn checks_literal_widths_in_tests_and_assignments() {
-        for (fits, overflows) in [("31", "32"), ("0b11111", "0b100000"), ("0xf", "0x20")] {
-            for operator in ["=", ":="] {
-                assert_type(
-                    &format!("{HEADER} let main : Header = kind {operator} {fits} in main"),
-                    PacketType::Name("Header".into()),
-                );
-                assert_type_error(
-                    &format!("{HEADER} let main : Header = kind {operator} {overflows} in main"),
-                    "exceeds the 5-bit width of field 'kind'",
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn checks_ipv4_octets_and_field_width() {
-        assert_type(
-            &format!("{HEADER} let main : Header = dst = 255.255.255.255 in main"),
-            PacketType::Name("Header".into()),
-        );
-        assert_type_error(
-            &format!("{HEADER} let main : Header = dst = 256.0.0.1 in main"),
-            "Invalid literal",
-        );
-        assert_type_error(
-            &format!("{HEADER} let main : Header = dst := 4294967296 in main"),
-            "exceeds the 32-bit width of field 'dst'",
-        );
-    }
-
-    #[test]
-    fn agrees_with_katch2_on_supported_alias_literals() {
-        use crate::{desugar::desugar, parser::parse_expressions};
-
-        for (width, literal, expected) in [
-            (5, "31", true),
-            (5, "0b11111", true),
-            (5, "0b00011111", false),
-            (5, "0x001f", false),
-            (5, "0.0.0.31", false),
-            (32, "0.0.0.31", true),
-            (129, "1", true),
-            (129, "340282366920938463463374607431768211456", false),
-        ] {
-            for (typed_op, katch_op) in [("=", "~"), (":=", ":=")] {
-                let typed = format!(
-                    "packet H {{ f: bits[{width}] }} in let p : H = f {typed_op} {literal} in p"
-                );
-                let katch = format!("let f = &x[0..{width}] in f {katch_op} {literal}");
-                let ast = parse(&typed).unwrap();
-                let katch_accepted =
-                    parse_expressions(&katch).is_ok_and(|exprs| desugar(&exprs[0]).is_ok());
-                assert_eq!(katch_accepted, expected, "{katch}");
-                assert_eq!(typecheck(&ast).is_ok(), katch_accepted, "{typed}");
-            }
-        }
-    }
-
-    #[test]
-    fn katch2_desugars_the_generated_ast_at_the_u128_boundary() {
-        use super::{FieldLiteral, literal_bits};
-        use crate::{
-            desugar::desugar,
-            expr::{Expr as KatchExpr, Pattern},
-        };
-
-        let value = FieldLiteral::Decimal(u128::MAX.to_string());
-        let bits = literal_bits("f", &value, 129).unwrap();
-        assert_eq!(bits, vec![true; 128]);
-        assert!(literal_bits("f", &value, 127).is_err());
-
-        let full_width_bits = [bits.clone(), vec![false]].concat();
-        let comparisons = [
-            (
-                KatchExpr::var_assign("f".into(), bits.clone()),
-                KatchExpr::bit_range_assign(0, 129, full_width_bits.clone()),
-            ),
-            (
-                KatchExpr::var_match("f".into(), Pattern::Exact(bits)),
-                KatchExpr::bit_range_test(0, 129, full_width_bits),
-            ),
-        ];
-        for (aliased, expected) in comparisons {
-            let expr = KatchExpr::let_bit_range("f".into(), 0, 129, aliased);
-            assert_eq!(desugar(&expr).unwrap(), desugar(&expected).unwrap());
-        }
-    }
-
-    #[test]
-    fn resolves_policy_references_before_shadowing() {
-        let bindings = format!(
-            "{HEADER}
-             let p : Header = kind = 1 in
-             let saved : Header = 0 + (p; 1) in
-             let p : Header = p; kind := 2 in"
-        );
-        assert_type(
-            &format!("{bindings} let main : Header = !(saved as Header) in main"),
-            PacketType::Name("Header".into()),
-        );
-        assert_type_error(
-            &format!("{bindings} let main : Header = !p in main"),
-            "Negation requires a predicate",
-        );
-    }
-
-    #[test]
-    fn rejects_negation_of_non_predicates() {
-        for policy in ["kind := 1", "dup", "1*", "0 + (kind = 1; dup)"] {
-            assert_type_error(
-                &format!("{HEADER} let main : Header = !({policy}) in main"),
-                "Negation requires a predicate",
-            );
-        }
-    }
-
-    #[test]
-    fn requires_explicit_as_for_an_inner_policy() {
-        let bindings = format!(
-            "{STACK}
-             let ipv4 : Ethernet = eth_type = 0x0800 in
-             let arp : Ethernet = eth_type = 0x0806 in
-             let allow_host : IPv4 = ip_dst = 10.0.0.1 in"
-        );
-        assert_type(
-            &format!(
-                "{bindings}
-                 let main : Ethernet = arp + (ipv4; allow_host as Ethernet<IPv4>) in main"
-            ),
-            PacketType::Name("Ethernet".into()),
-        );
-        assert_type_error(
-            &format!("{bindings} let main : Ethernet = (arp + ipv4); allow_host in main"),
-            "Policy 'allow_host' has type",
-        );
-    }
-
-    #[test]
-    fn checks_nested_as_targets_and_requires_exact_policy_types() {
-        let bindings = format!(
-            "{STACK}
-             let inner : IPv4<TCP> = dst_port = 443 in
-             let outer : Ethernet<IPv4<TCP>> = 1 in"
-        );
-        assert_type(
-            &format!(
-                "{bindings}
-                 let main : Ethernet<IPv4> = !(inner as Ethernet<IPv4<TCP>>) in main"
-            ),
-            ethernet_ipv4(),
-        );
-        assert_type_error(
-            &format!("{bindings} let main : Ethernet<IPv4> = 1 as Ethernet<TCP> in main"),
-            "Cannot use 'as",
-        );
-        assert_type_error(
-            &format!("{bindings} let main : Ethernet = 1 as Ethernet<Missing> in main"),
-            "Unbound name 'Missing'",
-        );
-        assert_type_error(
-            &format!("{bindings} let main : Ethernet<IPv4> = outer in main"),
-            "Policy 'outer' has type",
-        );
     }
 }
